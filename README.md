@@ -151,3 +151,24 @@ The kernel side of the broadcast: one message delivered to every receiver connec
 7. Returns the number of receivers that could not be delivered to, so 0 means everyone got it.
 
 Errors: `E_MB_INV_REQUEST` for a null message, `E_MB_INV_MSG` for an oversized data message, and whatever `ipc_get_mailbox` returns (`E_MB_NOT_EXIST`, `E_MB_INV_REQUEST`, `E_MB_INV_OWNER`). The delivery failures are not error codes; they come back as the positive count of receivers that were skipped.
+
+### Blocking on a mailbox
+
+The sleep itself happens inside the course-provided send and receive calls, but the channels those calls sleep on are created by my module, and my delete and broadcast functions are what wake the processes or tell them the mailbox is gone. Line numbers refer to `kern/ipc/ipc.c`.
+
+**Where the channels come from.** `sys_ipc_create_mailbox` (line 266) initialises the two channels every mailbox carries: `init_channel(&nowMail->blockedSenders, "blocked_senders")` and `init_channel(&nowMail->blockedReceivers, "blocked_receivers")` at lines 312-313. Without that initialisation send and receive would have nothing to sleep on.
+
+**Where a process actually sleeps.** These two are the given functions, not one of my seven, but they are the other half of the same machinery:
+- `sys_ipc_send` (line 193): when the target mailbox is full it runs `while (mb->msgsCnt >= mb->msgsMaxCnt) sleep(&(mb->blockedSenders), &(mb->lk));` at lines 218-220. The sender sleeps on the receiver's `blockedSenders` channel and releases the mailbox lock while it sleeps.
+- `sys_ipc_receive` (line 228): when the mailbox has no messages it runs `while (mb->msgsCnt == 0) sleep(&(mb->blockedReceivers), &(mb->lk));` at lines 249-251.
+- Waking them up: a successful send calls `wakeup_one(&(mb->blockedReceivers))` at line 224; a successful receive wakes a blocked sender, with `wakeup_all` if the mailbox is now empty and `wakeup_one` otherwise (lines 257-260), so senders are let in one at a time as room appears.
+
+**What my delete does to blocked processes.** `sys_ipc_delete_mailbox` (line 331) cannot simply free the mailbox, because environments may be asleep on it:
+- It walks `nowMail->blockedSenders.queue` (line 406) and, for each blocked sender, allocates a message of type `MSG_SEND_INV_MB` (line 421), puts it into that sender's own mailbox and wakes one of that mailbox's receivers (line 427).
+- It does the same for `nowMail->blockedReceivers.queue` (line 432) with `MSG_RCV_INV_MB` (line 447) and the same wake (line 453).
+- Then it wakes both channels, `wakeup_all(&nowMail->blockedSenders)` and `wakeup_all(&nowMail->blockedReceivers)` (lines 458-459), so every blocked environment returns from its sleep, finds the invalidation message in its own mailbox, and learns that the mailbox it was waiting on no longer exists.
+- Finally it frees the mailbox structure only when nothing was blocked on it (`blockedCnt == 0`, line 466). Otherwise the structure is left allocated, because the environments that just woke still hold pointers to it while they unwind.
+
+**Broadcast and blocked receivers.** `sys_ipc_broadcast` (line 636) never blocks. For each receiver it looks at that receiver's own mailbox; if the mailbox is full (`localMail->msgsCnt >= localMail->msgsMaxCnt`, line 697) it frees the copy, counts that receiver as a failed delivery and moves on, so a slow receiver cannot stall the sender. When the copy is queued it calls `wakeup_one(&localMail->blockedReceivers)` (line 706), which wakes a receiver that was asleep waiting for a message.
+
+**Which of the seven own which piece:** create [1] makes the channels, delete [2] invalidates the mailbox and wakes everything blocked on it, broadcast [7] wakes a blocked receiver after each delivery, and `ipc_get_mailbox` [5] is the resolver that send, receive and broadcast all call first to reach the mailbox under the caller's role. Connect [3] and disconnect [4] do not touch the blocked lists.
